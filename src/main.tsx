@@ -676,7 +676,7 @@ function App() {
           ) : (
             <div className="stage">
               <FlaskConical />
-              <span title="Ferry 0.5 · 완전히 종료하려면 설정 또는 트레이에서 Ferry 종료를 선택하세요.">
+              <span title="Ferry 1.0 · 완전히 종료하려면 설정 또는 트레이에서 Ferry 종료를 선택하세요.">
                 닫으면 트레이로
               </span>
             </div>
