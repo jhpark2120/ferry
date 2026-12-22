@@ -1,0 +1,43 @@
+[package]
+name = "ferry"
+version = "0.5.0"
+edition = "2021"
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+[dependencies]
+tauri-plugin-notification = '2'
+tauri-plugin-autostart = '2'
+unicode-normalization = "0.1"
+windows-sys = {version="0.61.2",features= ["Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Foundation"] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tokio = {version="1",features= ["process", "time", "rt-multi-thread", "macros", "io-util", "sync", "net"] }
+serde = { version = "1",features= ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = {version="1",features= ["v4"] }
+rusqlite = {version="0.37",features= ["bundled"] }
+rustls= {version="0.23",default-features=false,features= ["ring", "std"] }
+tokio-rustls= {version="0.26",default-features=false,features= ["ring"] }
+rcgen="0.13"
+bytes="1"
+hyper= {version="1",features= ["http1", "client", "server"] }
+hyper-util= {version="0.1",features= ["tokio"] }
+http-body-util="0.1"
+[dev-dependencies]
+tempfile="3"
+[features]
+default= ["custom-protocol"]
+custom-protocol= ["tauri/custom-protocol"]
+[profile.dev]
+debug=0
+incremental=true
+[profile.release]
+strip=true
+codegen-units=12
+
+
+
+
+[dependencies.tauri-plugin-single-instance]
+version = '2'

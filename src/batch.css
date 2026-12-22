@@ -1,0 +1,110 @@
+.contents-list {
+  font-size: 14px;
+  width: min(100%, 480px);
+  margin: 8px auto;
+  color: var(--accent);
+  text-align: center;
+}
+.contents-list summary {
+  cursor: pointer;
+  font-weight: 600;
+  list-style: revert;
+}
+.contents-list > div {
+  margin: 8px auto;
+  padding: 10px 14px;
+  max-height: 168px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  text-align: left;
+  color: var(--text);
+}
+.contents-list > div > div,
+.resume-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+.contents-list > div > div {
+  padding: 4px 0;
+}
+.contents-list span,
+.resume-line strong,
+.resume-line small {
+  overflow-wrap: anywhere;
+}
+.contents-list small,
+.resume-line small {
+  color: var(--sub);
+  flex: none;
+}
+.resume-line {
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  padding: 16px;
+  background: var(--soft);
+  margin: 12px 0;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+.resume-line p {
+  margin: 4px 0;
+  color: var(--sub);
+}
+.resume-line > div:first-child {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.os-toggle {
+  appearance: none;
+  width: 42px;
+  height: 24px;
+  border-radius: 14px;
+  background: var(--sub);
+  cursor: pointer;
+  padding: 3px;
+  transition: background 0.15s;
+}
+.os-toggle:checked {
+  background: var(--accent);
+}
+.os-toggle:before {
+  content: "";
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg);
+  transition: transform 0.15s;
+}
+.os-toggle:checked:before {
+  transform: translateX(18px);
+}
+.os-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.frame + .frame,
+.frame + .monitor {
+  margin-top: 12px;
+}
+.throughput {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 10px 14px;
+  margin-top: 16px;
+  border-radius: 10px;
+  background: var(--soft);
+  color: var(--sub);
+  font-size: 13px;
+}
+.throughput b {
+  margin-left: 4px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
