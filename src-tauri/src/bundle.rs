@@ -188,20 +188,53 @@ impl Plan {
         }
         let mut data = Stream {
             starts,
+            reader: Default::default(),
+            pool: Default::default(),
             hashes: vec![],
             sha: String::new(),
         };
-        let mut sha = Sha256::new();
-        for off in (0..size).step_by(CHUNK) {
-            let chunk = data.read(off, (size - off).min(CHUNK as u64) as usize)?;
-            sha.update(&chunk);
-            data.hashes.push(Sha256::digest(chunk).into());
-        }
-        data.sha = format!("{:x}", sha.finalize());
+        // Bound read-ahead while the ordered whole-file digest runs on another core.
+        let (send, recv) = std::sync::mpsc::sync_channel::<bytes::Bytes>(1);
+        data.sha = std::thread::scope(|scope| -> R<String> {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let mut sha = Sha256::new();
+                    for part in recv {
+                        sha.update(&part)
+                    }
+                    format!("{:x}", sha.finalize())
+                })
+                .map_err(fail)?;
+            for off in (0..size).step_by(CHUNK) {
+                let chunk = data.read(off, (size - off).min(CHUNK as u64) as usize)?;
+                send.send(chunk.clone()).map_err(fail)?;
+                data.hashes.push(Sha256::digest(&chunk).into());
+            }
+            drop(send);
+            worker.join().map_err(|_| "해시 계산 오류".into())
+        })?;
         Ok(data)
     }
 }
+type Pool = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+struct Buffer(Vec<u8>, Pool);
+impl AsRef<[u8]> for Buffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Ok(mut p) = self.1.lock() {
+            if p.len() < 3 {
+                p.push(std::mem::take(&mut self.0))
+            }
+        }
+    }
+}
 pub struct Stream {
+    reader: std::sync::Mutex<Option<(u64, File, u64)>>,
+    pool: Pool,
     starts: Vec<(u64, PathBuf, u64)>,
     hashes: Vec<[u8; 32]>,
     pub sha: String,
@@ -224,28 +257,40 @@ impl Stream {
         }
         Ok(out)
     }
-    pub fn read(&self, offset: u64, len: usize) -> R<Vec<u8>> {
-        let mut out = vec![0; len];
+    pub fn read(&self, offset: u64, len: usize) -> R<bytes::Bytes> {
+        let mut out = self.pool.lock().unwrap().pop().unwrap_or_default();
+        out.resize(len, 0);
+        let mut reader = self.reader.lock().unwrap();
         let mut at = offset;
         let mut pos = 0;
         let index = self
             .starts
             .partition_point(|(start, _, n)| start + n <= offset);
         for (start, p, size) in &self.starts[index..] {
-            let mut f = open_source(p)?;
+            if reader.as_ref().is_none_or(|(base, _, _)| base != start) {
+                *reader = Some((*start, open_source(p)?, 0))
+            }
+            let (_, f, cursor) = reader.as_mut().unwrap();
             if f.metadata().map_err(fail)?.len() != *size {
                 return Err("원본이 변경되었습니다.".into());
             }
             let within = at - start;
-            f.seek(SeekFrom::Start(within)).map_err(fail)?;
+            if within != *cursor {
+                f.seek(SeekFrom::Start(within)).map_err(fail)?;
+            }
             let n = (len - pos).min((size - within) as usize);
             f.read_exact(&mut out[pos..pos + n]).map_err(fail)?;
+            *cursor = within + n as u64;
+            if *cursor == *size {
+                reader.take();
+            }
             pos += n;
             at += n as u64;
             if pos == len {
                 break;
             }
         }
+        drop(reader);
         if pos != len
             || self
                 .hashes
@@ -254,7 +299,7 @@ impl Stream {
         {
             return Err("원본 내용이 변경되었습니다. 다시 선택하세요.".into());
         }
-        Ok(out)
+        Ok(bytes::Bytes::from_owner(Buffer(out, self.pool.clone())))
     }
 }
 pub struct Stage {
@@ -282,6 +327,16 @@ impl Drop for Stage {
     }
 }
 impl Stage {
+    pub fn verified_tree(path: PathBuf) -> Self {
+        // Direct-tree cleanup belongs to the checkpoint owner, including on failure.
+        Self {
+            path,
+            files: vec![],
+            dirs: vec![],
+            guards: vec![],
+            published: true,
+        }
+    }
     pub fn extract(root: &Path, src: &mut File, list: &[Entry], job: &Shared) -> R<Self> {
         let path = root.join(format!(".ferry-{}.stage", uuid::Uuid::new_v4()));
         fs::create_dir(&path).map_err(fail)?;
@@ -386,7 +441,7 @@ mod tests {
         let (pick, plan) = Plan::scan(vec![f.clone(), g]).unwrap();
         let stream = plan.stream(6).unwrap();
         let data = stream.read(0, 6).unwrap();
-        assert_eq!(data, b"abcxyz");
+        assert_eq!(&data[..], b"abcxyz");
         fs::write(f, b"bad").unwrap();
         assert!(stream.read(0, 6).is_err());
         let b = Book(root.join("test.db"));

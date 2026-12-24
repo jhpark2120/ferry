@@ -108,3 +108,28 @@
   color: var(--text);
   font-variant-numeric: tabular-nums;
 }
+.probe {
+  margin: 12px 0;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.probe > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.probe strong {
+  overflow-wrap: anywhere;
+}
+.probe > div:first-child span {
+  color: var(--sub);
+  font-size: 13px;
+}
+.probe button {
+  margin-left: auto;
+}
+.probe .throughput {
+  margin-top: 12px;
+}

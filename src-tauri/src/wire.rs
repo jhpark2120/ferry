@@ -499,7 +499,7 @@ impl Session {
         let base = format!("/v1/transfers/{id}");
         if path == base && method == "GET" {
             let j = job.lock().unwrap();
-            return Ok(serde_json::json!({"state":if j.phase=="queued"{"pending"}else{&j.phase},"max_batch":MAX_BATCH,"waiting":j.phase=="queued","committed_bytes":j.bytes}).to_string());
+            return Ok(serde_json::json!({"state":if j.phase=="queued"{"pending"}else{&j.phase},"max_batch":MAX_BATCH,"pipeline":WINDOW,"waiting":j.phase=="queued","committed_bytes":j.bytes}).to_string());
         }
         if method == "POST" && path == format!("{base}/cancel") {
             let mut j = job.lock().unwrap();
@@ -545,6 +545,98 @@ impl Session {
         Ok(serde_json::json!({"committed_bytes":bytes,"commit_ms":ms}).to_string())
     }
 }
+const WINDOW: usize = 16;
+const GROUP: usize = 4;
+
+// A request carries up to four ordered groups. One group may be in disk I/O
+// while the following group is read from TLS. Only the writer commits progress.
+async fn pipeline(
+    r: Request<Incoming>,
+    ctx: Arc<Mutex<Session>>,
+    s: State,
+    n: Net,
+    d: Device,
+    proof: Vec<u8>,
+    sha: String,
+) -> R<String> {
+    let parts = sha.split(',').count();
+    if !(1..=WINDOW).contains(&parts)
+        || !sha
+            .split(',')
+            .all(|x| x.len() == 64 && x.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("청크 목록 오류".into());
+    }
+    let len = r
+        .headers()
+        .get("content-length")
+        .and_then(|h| h.to_str().ok()?.parse::<usize>().ok())
+        .filter(|&v| v <= parts * CHUNK && v > (parts - 1) * CHUNK)
+        .ok_or("청크 크기 오류")?;
+    let path = r.uri().path().to_owned();
+    let (base, index) = path.rsplit_once('/').ok_or("경로 오류")?;
+    let index = index.parse::<usize>().map_err(fail)?;
+    let base = base.to_string();
+    {
+        let c = ctx.lock().unwrap();
+        let j = c.job.as_ref().ok_or("승인 필요")?.lock().unwrap();
+        if base != format!("/v1/transfers/{}/files/1/chunks", j.id)
+            || index != j.bytes as usize / CHUNK
+            || len as u64 != (j.size - j.bytes).min((parts * CHUNK) as u64)
+        {
+            return Err("잘못된 청크 위치".into());
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let task = tokio::task::spawn_blocking(move || -> R<String> {
+        let hashes: Vec<_> = sha.split(',').collect();
+        let mut total_ms = 0u64;
+        let mut done = 0;
+        for (k, group) in hashes.chunks(GROUP).enumerate() {
+            let bytes = rx.blocking_recv().ok_or("전송 중단")?;
+            if s.remote.off() || !trusted(&s, &n, &d, &proof) {
+                return Err("신뢰 해제".into());
+            }
+            let route = format!("{base}/{}", index + k * GROUP);
+            let reply =
+                ctx.lock()
+                    .unwrap()
+                    .process(&s, &d, "PUT", &route, bytes, &group.join(","))?;
+            let obj: serde_json::Value = serde_json::from_str(&reply).map_err(fail)?;
+            if obj.get("state").is_some() {
+                return Ok(reply);
+            }
+            total_ms += obj["commit_ms"].as_u64().unwrap_or(0);
+            done = obj["committed_bytes"].as_u64().ok_or("저장 확인 오류")?;
+        }
+        Ok(serde_json::json!({"committed_bytes":done,"commit_ms":total_ms}).to_string())
+    });
+    let mut input = Limited::new(r.into_body(), len);
+    let mut left = len;
+    let mut buf = bytes::BytesMut::with_capacity(left.min(GROUP * CHUNK));
+    while let Some(frame) = input.frame().await {
+        if let Ok(mut data) = frame.map_err(fail)?.into_data() {
+            while !data.is_empty() {
+                let size = left.min(GROUP * CHUNK);
+                if size == 0 {
+                    return Err("초과 데이터".into());
+                }
+                buf.extend_from_slice(&data.split_to((size - buf.len()).min(data.len())));
+                if buf.len() == size {
+                    let _ = tx.send(buf.freeze()).await;
+                    left -= size;
+                    buf = bytes::BytesMut::with_capacity(left.min(GROUP * CHUNK));
+                }
+            }
+        }
+    }
+    drop(tx);
+    let result = task.await.map_err(fail)??;
+    if left != 0 {
+        return Err("불완전한 청크".into());
+    }
+    Ok(result)
+}
 async fn receive(tls: Channel, s: State, n: Net, d: Device, cert: Vec<u8>) -> R<()> {
     let session = Arc::new(Mutex::new(Session {
         job: None,
@@ -563,6 +655,23 @@ async fn receive(tls: Channel, s: State, n: Net, d: Device, cert: Vec<u8>) -> R<
             proof.clone(),
         );
         async move {
+            if r.uri().path().starts_with("/v1/probe/") {
+                let allowed = ctx.lock().unwrap().job.is_none()
+                    && !st.remote.off()
+                    && trusted(&st, &scope, &peer, &proof);
+                let res = if allowed {
+                    probe::respond(&st, &peer, r).await
+                } else {
+                    Err("신뢰 해제".into())
+                };
+                return Ok::<_, Infallible>(match res {
+                    Ok(bytes) => Response::new(Full::new(bytes)),
+                    Err(_) => Response::builder()
+                        .status(403)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                });
+            }
             let res: R<String> = async {
                 let path = r.uri().path().to_owned();
                 let method = r.method().to_string();
@@ -581,6 +690,9 @@ async fn receive(tls: Channel, s: State, n: Net, d: Device, cert: Vec<u8>) -> R<
                     });
                     if !allowed {
                         return Err("수신 승인 필요".into());
+                    }
+                    if r.headers().contains_key("x-ferry-pipeline") {
+                        return pipeline(r, ctx, st, scope, peer, proof, sha).await;
                     }
                 }
                 let cap = if method == "PUT" {
@@ -766,27 +878,35 @@ pub async fn send(s: State, n: Net, d: Device, source: Stream, job: Shared) {
         stop(&s, &job, &e)
     }
 }
-async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) -> R<()> {
-    let info = job.lock().unwrap().clone();
-    let cert = pin(s, &n, &d)?;
-    verify(s, &n, &d).await?;
+async fn transfer_channel(s: &State, n: &Net, d: &Device, cert: &[u8]) -> R<Channel> {
     let (tls, _, _) = timeout(Duration::from_secs(15), async {
-        let stream = dial(&n, &d).await?;
+        let stream = dial(n, d).await?;
         identity::connect(
             stream,
             s.book.clone(),
             n.scope.clone(),
-            Some(cert.clone()),
+            Some(cert.to_vec()),
             false,
         )
         .await
     })
     .await
     .map_err(|_| "연결 시간 초과 · TCP 43821과 수신 상태를 확인하세요.")??;
+
+    Ok(tls)
+}
+mod probe;
+pub use probe::measure;
+async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) -> R<()> {
+    let info = job.lock().unwrap().clone();
+    let cert = pin(s, &n, &d)?;
+    verify(s, &n, &d).await?;
+    let tls = transfer_channel(s, &n, &d, &cert).await?;
     let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
         .map_err(fail)?;
     tokio::spawn(conn);
+    let progress = s.book.db()?;
     let f = Arc::new(source);
     let base = format!("/v1/transfers/{}", info.id);
     let offer = make_offer(&info, &s.book.plan(&info.id)?, info.phase == "reconnecting");
@@ -810,6 +930,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
     let mut index = 0;
     let mut batch = 1usize;
     let mut limit = 1usize;
+    let mut piped = false;
     let mut samples = std::collections::VecDeque::new();
     let mut approved = false;
     loop {
@@ -857,13 +978,24 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
             }
             if state != "sending" || phase == "paused" {
                 samples.clear();
-                sleep(Duration::from_millis(700)).await;
+                sleep(Duration::from_millis(
+                    if state == "pending" && phase != "paused" && status["waiting"] != true {
+                        200
+                    } else {
+                        700
+                    },
+                ))
+                .await;
                 continue;
             }
             limit = status["max_batch"]
                 .as_u64()
                 .unwrap_or(1)
                 .clamp(1, MAX_BATCH as u64) as usize;
+            if let Some(v) = status["pipeline"].as_u64() {
+                limit = v.clamp(1, WINDOW as u64) as usize;
+                piped = true;
+            }
             batch = batch.min(limit);
             approved = true;
             let mut j = job.lock().unwrap();
@@ -941,6 +1073,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
                 f.clone(),
                 nbytes,
                 len,
+                piped,
             ),
         )
         .await
@@ -985,7 +1118,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
         if j.history.len() > 60 {
             j.history.remove(0);
         }
-        s.book.save(&j)?;
+        Book::save_on(&progress, &j)?;
     }
 }
 #[cfg(test)]

@@ -228,7 +228,17 @@ async fn control(
         let dest = dest.into_path().map_err(fail)?;
         let _guards = lock_dir(&dest)?;
         let mut j = shared.lock().unwrap();
-        volume_check(&dest, Some(j.size * if j.folders > 0 { 2 } else { 1 }))?;
+        volume_check(
+            &dest,
+            Some(
+                j.size
+                    * if j.folders > 0 && !j.direct_tree() {
+                        2
+                    } else {
+                        1
+                    },
+            ),
+        )?;
         j.checkpoint.root = dest.clone();
         j.step("accept")?;
         if let Err(e) = s.book.save(&j) {
@@ -238,6 +248,15 @@ async fn control(
         s.selected.lock().unwrap().insert(id, dest);
         Ok(true)
     }
+}
+#[tauri::command]
+async fn diagnose(s: State<'_, Arc<AppState>>, id: String) -> R<serde_json::Value> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        wire::measure(s.inner().clone(), id),
+    )
+    .await
+    .map_err(|_| "측정 시간 초과")?
 }
 #[tauri::command]
 fn quit(app: AppHandle) {
@@ -297,6 +316,7 @@ pub fn start() {
             propose,
             control,
             manifest,
+            diagnose,
             quit,
             crate::queue::preferences
         ])

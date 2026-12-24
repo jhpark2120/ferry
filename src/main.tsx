@@ -141,6 +141,24 @@ function Contents({ data }: { data: Picked | Job }) {
 type Options = { send: number; receive: number; alerts: boolean };
 type Prefs = { options: Options; startup: boolean };
 function App() {
+  type Probe = { ping: number; up: number; down: number };
+  const [probing, setProbing] = useState("");
+  const [probes, setProbes] = useState<Record<string, Probe>>({});
+  async function measure(id: string) {
+    if (probing || demo) return;
+    setProbing(id);
+    setProbes((old) =>
+      Object.fromEntries(Object.entries(old).filter(([k]) => k !== id)),
+    );
+    try {
+      const value = await invoke<Probe>("diagnose", { id });
+      setProbes((old) => ({ ...old, [id]: value }));
+    } catch (err) {
+      notify(err);
+    } finally {
+      setProbing("");
+    }
+  }
   const [prefs, setPrefs] = useState<Prefs>({
     options: { send: 1, receive: 1, alerts: true },
     startup: false,
@@ -676,7 +694,7 @@ function App() {
           ) : (
             <div className="stage">
               <FlaskConical />
-              <span title="Ferry 1.0 · 완전히 종료하려면 설정 또는 트레이에서 Ferry 종료를 선택하세요.">
+              <span title="Ferry 1.1 · 완전히 종료하려면 설정 또는 트레이에서 Ferry 종료를 선택하세요.">
                 닫으면 트레이로
               </span>
             </div>
@@ -1363,14 +1381,39 @@ function App() {
                   peers
                     .filter((d) => d.ready)
                     .map((d) => (
-                      <p key={d.id}>
-                        {d.name} · {d.route}
-                      </p>
+                      <div className="probe" key={d.id}>
+                        <div>
+                          <strong>{d.name}</strong>
+                          <span>{d.route}</span>
+                          <Button
+                            variant="outline"
+                            disabled={!!probing || total > 0}
+                            onClick={() => measure(d.id)}
+                          >
+                            {probing === d.id ? "측정 중…" : "속도 측정"}
+                          </Button>
+                        </div>
+                        {probes[d.id] && (
+                          <div className="throughput" role="status">
+                            <span>
+                              보내기 <b>{probes[d.id].up.toFixed(1)} Mbps</b>
+                            </span>
+                            <span>
+                              받기 <b>{probes[d.id].down.toFixed(1)} Mbps</b>
+                            </span>
+                            <span>
+                              앱 응답 <b>{probes[d.id].ping.toFixed(1)} ms</b>
+                            </span>
+                          </div>
+                        )}
+                      </div>
                     ))}
                 {!demo && (
                   <p>
-                    전송 중 경로가 표시됩니다. 중계를 거치면 직접 연결보다 느릴
-                    수 있습니다.
+                    양쪽 PC에서 Ferry 1.1 이상을 실행하세요. 전송이 없을 때
+                    방향별 8 MiB를 메모리로 주고받습니다. 회선과 앱의 암호화
+                    처리 속도가 함께 반영됩니다. 분당 최대 3회 측정할 수
+                    있습니다.
                   </p>
                 )}
                 <p>

@@ -125,12 +125,12 @@ pub fn open_source(p: &Path) -> R<File> {
     let f = OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .custom_flags(0x00200000)
+        .custom_flags(0x08200000)
         .open(p)
         .map_err(fail)?;
     let m = f.metadata().map_err(fail)?;
     if !m.is_file() || m.file_attributes() & 0x400 != 0 || m.len() > 1 << 40 {
-        return Err("1 TiB 이하의 일반 파일를 선택하세요.".into());
+        return Err("1 TiB 이하의 일반 파일을 선택하세요.".into());
     }
     Ok(f)
 }
@@ -172,6 +172,8 @@ pub struct Job {
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Checkpoint {
+    #[serde(default)]
+    pub tree: Vec<(String, String, bool)>,
     pub root: PathBuf,
     pub part: String,
     pub key: String,
@@ -204,6 +206,10 @@ impl Job {
             binding: String::new(),
             checkpoint: Default::default(),
         }
+    }
+    // Limit handles and checkpoint metadata per transfer.
+    pub fn direct_tree(&self) -> bool {
+        self.folders > 0 && self.files + self.folders <= 256
     }
     pub fn expire(&mut self) {
         if matches!(self.phase.as_str(), "disconnected" | "queued" | "held")
@@ -256,7 +262,10 @@ impl Book {
         Ok(c)
     }
     pub fn save(&self, j: &Job) -> R<()> {
-        self.db()?.execute("INSERT INTO log VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data=excluded.data, stamp=excluded.stamp",params![j.id,now(),serde_json::to_string(j).map_err(fail)?]).map_err(fail)?;
+        Self::save_on(&self.db()?, j)
+    }
+    pub fn save_on(db: &Connection, j: &Job) -> R<()> {
+        db.execute("INSERT INTO log VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data=excluded.data, stamp=excluded.stamp",params![j.id,now(),serde_json::to_string(j).map_err(fail)?]).map_err(fail)?;
         Ok(())
     }
     pub fn plan(&self, id: &str) -> R<crate::bundle::Plan> {

@@ -76,6 +76,12 @@ async fn worker(dir: PathBuf, a: bool) {
     wait(|| dir.join(if a { "B/paired" } else { "A/paired" }).exists()).await;
     let bench = std::env::var_os("FERRY_BENCH").is_some();
     let total = if bench { 32 * CHUNK + 345 } else { CHUNK + 345 };
+    if std::env::var_os("FERRY_PROBE_TEST").is_some() && a {
+        let values = measure(s.clone(), d.id.clone()).await.unwrap();
+        assert!(values["up"].as_f64().unwrap() > 0. && values["down"].as_f64().unwrap() > 0.);
+        assert!(s.jobs.lock().unwrap().is_empty());
+        eprintln!("PROBE {values}");
+    }
     for round in 0..3 {
         let length = if round == 0 { CHUNK + 345 } else { total };
         let name = format!("자료{round}.bin");

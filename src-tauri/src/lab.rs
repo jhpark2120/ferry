@@ -67,6 +67,7 @@ pub async fn upload(
     source: std::sync::Arc<crate::bundle::Stream>,
     offset: u64,
     len: usize,
+    pipeline: bool,
 ) -> R<serde_json::Value> {
     let count = len.div_ceil(CHUNK);
     let hashes = source.hash_list(offset as usize / CHUNK, count)?;
@@ -76,9 +77,7 @@ pub async fn upload(
             if push.is_closed() {
                 break;
             }
-            let data = source
-                .read(offset + pos as u64, (len - pos).min(CHUNK))
-                .map(Bytes::from);
+            let data = source.read(offset + pos as u64, (len - pos).min(CHUNK));
             let failed = data.is_err();
             if push
                 .blocking_send(data.map_err(std::io::Error::other))
@@ -89,7 +88,11 @@ pub async fn upload(
             }
         }
     });
-    let req = Request::put(url)
+    let mut req = Request::put(url);
+    if pipeline {
+        req = req.header("X-Ferry-Pipeline", "1")
+    }
+    let req = req
         .header("Host", "localhost")
         .header("Content-Length", len)
         .header("X-Chunk-SHA256", hashes)
@@ -184,7 +187,10 @@ async fn pair(
     }
     Ok((s, c))
 }
+mod tree;
 pub struct Sink {
+    progress: rusqlite::Connection,
+    tree: Option<tree::Tree>,
     file: Option<File>,
     temp: PathBuf,
     root: PathBuf,
@@ -220,6 +226,10 @@ pub fn cleanup(c: &Checkpoint) {
     }
     let Ok(_g) = lock_dir(&c.root) else { return };
     let p = c.root.join(&c.part);
+    if c.part.ends_with(".stage") {
+        tree::cleanup(c);
+        return;
+    }
     if let Ok(f) = open_source(&p) {
         if file_key(&f).as_ref() == Ok(&c.key) {
             drop(f);
@@ -230,6 +240,7 @@ pub fn cleanup(c: &Checkpoint) {
 impl Drop for Sink {
     fn drop(&mut self) {
         drop(self.file.take());
+        drop(self.tree.take());
         let j = self.job.lock().unwrap();
         if j.binding.is_empty()
             || matches!(
@@ -237,7 +248,11 @@ impl Drop for Sink {
                 "done" | "cancelled" | "declined" | "expired"
             )
         {
-            let _ = std::fs::remove_file(&self.temp);
+            if j.checkpoint.part.ends_with(".stage") {
+                cleanup(&j.checkpoint)
+            } else {
+                let _ = std::fs::remove_file(&self.temp);
+            }
         }
     }
 }
@@ -252,11 +267,59 @@ impl Sink {
         let fresh = c.part.is_empty();
         if fresh {
             c.root = root.clone();
-            c.part = format!(".ferry-{}.part", uuid::Uuid::new_v4());
+            c.part = format!(
+                ".ferry-{}.{}",
+                uuid::Uuid::new_v4(),
+                if j.direct_tree() { "stage" } else { "part" }
+            );
         } else if root != c.root || !valid(&c.part) || !c.part.starts_with(".ferry-") {
             return Err("임시 경로가 변경되었습니다.".into());
         }
         let temp = root.join(&c.part);
+        if c.part.ends_with(".stage") && j.direct_tree() {
+            let plan = book.plan(&j.id)?;
+            if crate::bundle::validate(&plan.entries, j.size)? != (j.files, j.folders) {
+                return Err("목록이 다릅니다.".into());
+            }
+            let list = plan.entries.as_deref().ok_or("목록 없음")?;
+            volume_check(&root, Some(j.size - j.bytes))?;
+            let prepared = (|| -> R<_> {
+                let mut tree = tree::Tree::open(&temp, &mut c, list, fresh)?;
+                let prefix = tree.verify(j.bytes, &job, false)?;
+                if j.bytes != 0 && format!("{:x}", prefix.clone().finalize()) != c.prefix {
+                    return Err("임시 폴더의 내용이 변경되었습니다. 새 전송을 요청하세요.".into());
+                }
+                let mut current = job.lock().unwrap();
+                if current.phase == "cancelled" {
+                    return Err("취소되었습니다.".into());
+                }
+                current.checkpoint = c.clone();
+                if current.phase == "reconnecting" {
+                    current.phase = "sending".into();
+                    current.path.clear()
+                }
+                book.save(&current)?;
+                Ok((tree, prefix))
+            })();
+            if fresh && prepared.is_err() {
+                cleanup(&c)
+            }
+            let (tree, prefix) = prepared?;
+            return Ok(Self {
+                progress: book.db()?,
+                tree: Some(tree),
+                file: None,
+                temp,
+                root,
+                _guards: guards,
+                job,
+                book,
+                prefix,
+                chunk: (j.bytes as usize).div_ceil(CHUNK),
+                last: None,
+                samples: vec![(Instant::now(), j.bytes)],
+            });
+        }
         let mut file = OpenOptions::new()
             .create_new(fresh)
             .read(true)
@@ -312,6 +375,8 @@ impl Sink {
             book.save(&current)?;
         }
         Ok(Self {
+            progress: book.db()?,
+            tree: None,
             file: Some(file),
             temp,
             root,
@@ -330,12 +395,32 @@ impl Sink {
             || count > MAX_BATCH
             || sha.len() != count * 65 - 1
             || sha.split(',').count() != count
-            || !body
+        {
+            return Err("청크 해시 오류".into());
+        }
+        let verify = || -> R<()> {
+            if !body
                 .chunks(CHUNK)
                 .zip(sha.split(','))
                 .all(|(data, expected)| digest(data) == expected)
-        {
-            return Err("청크 해시 오류".into());
+            {
+                return Err("청크 해시 오류".into());
+            }
+            Ok(())
+        };
+        // Verify each chunk and update a tentative cumulative digest concurrently.
+        let mut next = self.prefix.clone();
+        if count > 1 {
+            std::thread::scope(|scope| -> R<()> {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, || next.update(body))
+                    .map_err(fail)?;
+                verify()?;
+                worker.join().map_err(|_| "해시 계산 오류".to_string())
+            })?;
+        } else {
+            verify()?;
+            next.update(body);
         }
         let mut j = self.job.lock().unwrap();
         if !matches!(j.phase.as_str(), "sending" | "paused") {
@@ -350,24 +435,16 @@ impl Sink {
         {
             return Err("잘못된 청크 위치 또는 길이".into());
         }
-        let f = self.file.as_mut().ok_or("이미 닫힌 파일")?;
-        if count > 1 {
-            // A failed write must never advance the recovery digest.
-            let mut next = self.prefix.clone();
-            std::thread::scope(|scope| -> R<()> {
-                let worker = std::thread::Builder::new()
-                    .spawn_scoped(scope, || next.update(body))
-                    .map_err(fail)?;
-                f.write_all(body).map_err(fail)?;
-                f.sync_data().map_err(fail)?;
-                worker.join().map_err(|_| "해시 계산 오류".to_string())
-            })?;
-            self.prefix = next;
-        } else {
+        let mut write = || -> R<()> {
+            if let Some(tree) = self.tree.as_mut() {
+                return tree.put(j.bytes, body);
+            }
+            let f = self.file.as_mut().ok_or("이미 닫힌 파일")?;
             f.write_all(body).map_err(fail)?;
-            f.sync_data().map_err(fail)?;
-            self.prefix.update(body);
-        }
+            f.sync_data().map_err(fail)
+        };
+        write()?;
+        self.prefix = next;
         j.batch_bytes = body.len();
         j.checkpoint.prefix = format!("{:x}", self.prefix.clone().finalize());
         j.expires = crate::model::now() + 7 * 86400;
@@ -385,7 +462,7 @@ impl Sink {
         if j.history.len() > 60 {
             j.history.remove(0);
         }
-        self.book.save(&j)?;
+        Book::save_on(&self.progress, &j)?;
         Ok(j.bytes)
     }
     pub fn finish(&mut self) -> R<()> {
@@ -399,29 +476,40 @@ impl Sink {
             }
             j.phase = "checking".into();
         }
-        let mut f = self.file.take().ok_or("임시 파일 없음")?;
-        f.sync_all().map_err(fail)?;
         let snapshot = self.job.lock().unwrap().clone();
-        let mut stage = if snapshot.folders > 0 {
-            let plan = self.book.plan(&snapshot.id)?;
-            crate::bundle::validate(&plan.entries, snapshot.size)?;
-            Some(Stage::extract(
-                &self.root,
-                &mut f,
-                plan.entries.as_deref().ok_or("목록 없음")?,
-                &self.job,
-            )?)
+        let mut file = self.file.take();
+        let mut stage = if let Some(mut tree) = self.tree.take() {
+            let sha = tree.verify(snapshot.size, &self.job, true)?;
+            if format!("{:x}", sha.finalize()) != snapshot.hash {
+                return Err("폴더 해시 불일치".into());
+            }
+            drop(tree);
+            Some(Stage::verified_tree(self.temp.clone()))
         } else {
-            None
-        };
-        let sha = if stage.is_some() {
-            snapshot.hash
-        } else {
-            hash(&mut f)?
+            let f = file.as_mut().ok_or("임시 파일 없음")?;
+            f.sync_all().map_err(fail)?;
+            if f.metadata().map_err(fail)?.len() != snapshot.size {
+                return Err("크기 불일치".into());
+            }
+            if snapshot.folders > 0 {
+                let plan = self.book.plan(&snapshot.id)?;
+                crate::bundle::validate(&plan.entries, snapshot.size)?;
+                Some(Stage::extract(
+                    &self.root,
+                    f,
+                    plan.entries.as_deref().ok_or("목록 없음")?,
+                    &self.job,
+                )?)
+            } else {
+                if hash(f)? != snapshot.hash {
+                    return Err("파일 해시 불일치".into());
+                }
+                None
+            }
         };
         let mut j = self.job.lock().unwrap();
-        if j.phase != "checking" || j.hash != sha || f.metadata().map_err(fail)?.len() != j.size {
-            return Err("취소되었거나 전체 해시가 일치하지 않습니다.".into());
+        if j.phase != "checking" {
+            return Err("저장 취소".into());
         }
         let name = j.name.clone();
         let p = Path::new(&name);
@@ -451,9 +539,10 @@ impl Sink {
             };
             match published {
                 Ok(()) => {
-                    drop(f);
+                    drop(file);
                     let mut completed = j.clone();
                     completed.phase = "done".into();
+                    completed.checkpoint = Checkpoint::default();
                     self.book.save(&completed)?;
                     *j = completed;
                     return Ok(());
@@ -745,5 +834,104 @@ mod tests {
             .path()
             .extension()
             .is_some_and(|v| v == "part")))
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+    use crate::bundle::Plan;
+    fn fixture(root: &Path) -> (Shared, Book, Vec<u8>) {
+        let src = root.join("bundle");
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        let a = vec![5; CHUNK - 47];
+        let b = vec![22; CHUNK + 130];
+        std::fs::write(src.join("first"), a).unwrap();
+        std::fs::write(src.join("second"), b).unwrap();
+        let (pick, plan) = Plan::scan(vec![src]).unwrap();
+        let stream = plan.stream(pick.size).unwrap();
+        let mut data = vec![];
+        for start in (0..pick.size).step_by(CHUNK) {
+            data.extend_from_slice(
+                &stream
+                    .read(start, CHUNK.min((pick.size - start) as usize))
+                    .unwrap(),
+            )
+        }
+        let mut j = Job::new("copy".into(), pick.size, stream.sha);
+        j.files = pick.files;
+        j.folders = pick.folders;
+        j.binding = "qa".into();
+        j.step("accept").unwrap();
+        let book = Book(root.join("q.db"));
+        book.record(&j.id, &plan).unwrap();
+        (Arc::new(Mutex::new(j)), book, data)
+    }
+    #[test]
+    fn direct_resume_cross_file() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let (job, book, data) = fixture(root);
+        let mut sink = Sink::start(root.into(), job.clone(), book.clone()).unwrap();
+        assert!(sink.tree.is_some() && sink.file.is_none());
+        assert!(!root.join("copy").exists());
+        let head = &data[..2 * CHUNK];
+        let hashes = head.chunks(CHUNK).map(digest).collect::<Vec<_>>().join(",");
+        assert!(sink
+            .put(
+                0,
+                head,
+                &format!("{},{}", digest(&head[..CHUNK]), digest(b"bad"))
+            )
+            .is_err());
+        assert_eq!(job.lock().unwrap().bytes, 0);
+        sink.put(0, head, &hashes).unwrap();
+        drop(sink);
+        let restored = book.load().unwrap()[0].clone();
+        restored.lock().unwrap().phase = "reconnecting".into();
+        let mut sink = Sink::start(root.into(), restored.clone(), book).unwrap();
+        assert_eq!(restored.lock().unwrap().bytes, head.len() as u64);
+        let tail = &data[head.len()..];
+        sink.put(2, tail, &digest(tail)).unwrap();
+        sink.finish().unwrap();
+        for name in ["first", "second"] {
+            assert_eq!(
+                std::fs::read(root.join("copy").join(name)).unwrap(),
+                std::fs::read(root.join("bundle").join(name)).unwrap()
+            );
+        }
+        assert!(root.join("copy/empty").is_dir());
+    }
+    #[test]
+    fn replacement_never_written_or_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let (job, book, _) = fixture(root);
+        let sink = Sink::start(root.into(), job.clone(), book.clone()).unwrap();
+        let stage = sink.temp.clone();
+        drop(sink);
+        let f = stage.join("first");
+        std::fs::rename(&f, root.join("old")).unwrap();
+        std::fs::write(&f, b"other").unwrap();
+        assert!(Sink::start(root.into(), job.clone(), book).is_err());
+        cleanup(&job.lock().unwrap().checkpoint);
+        assert_eq!(std::fs::read(f).unwrap(), b"other");
+    }
+    #[test]
+    fn direct_cancel_and_limits() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let (job, book, _) = fixture(root);
+        let sink = Sink::start(root.into(), job.clone(), book.clone()).unwrap();
+        let stage = sink.temp.clone();
+        job.lock().unwrap().step("cancel").unwrap();
+        drop(sink);
+        assert!(!stage.exists());
+        let mut j = job.lock().unwrap();
+        j.folders = 1;
+        j.files = 255;
+        assert!(j.direct_tree());
+        j.files += 1;
+        assert!(!j.direct_tree())
     }
 }
