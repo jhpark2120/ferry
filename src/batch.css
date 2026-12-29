@@ -133,3 +133,15 @@
 .probe .throughput {
   margin-top: 12px;
 }
+
+@media (max-width: 600px) {
+  .zone .flex {
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: 100%;
+  }
+  .zone .flex button {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+}

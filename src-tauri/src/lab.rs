@@ -68,16 +68,50 @@ pub async fn upload(
     offset: u64,
     len: usize,
     pipeline: bool,
+    compress: bool,
+    state: std::sync::Arc<AppState>,
 ) -> R<serde_json::Value> {
     let count = len.div_ceil(CHUNK);
     let hashes = source.hash_list(offset as usize / CHUNK, count)?;
+    let encoded = if compress && count == 1 {
+        let src = source.clone();
+        tokio::task::spawn_blocking(move || -> R<_> {
+            let raw = src.read(offset, len)?;
+            Ok(crate::smart::pack(&raw).map(Bytes::from))
+        })
+        .await
+        .map_err(fail)??
+    } else {
+        None
+    };
+    let wire_len = encoded.as_ref().map_or(len, Bytes::len);
     let (push, rx) = tokio::sync::mpsc::channel(1);
     let task = tokio::task::spawn_blocking(move || {
         for pos in (0..len).step_by(CHUNK) {
             if push.is_closed() {
                 break;
             }
-            let data = source.read(offset + pos as u64, (len - pos).min(CHUNK));
+            let data = if let Some(buf) = &encoded {
+                Ok(buf.clone())
+            } else {
+                source.read(offset + pos as u64, (len - pos).min(CHUNK))
+            };
+            if let Ok(buf) = &data {
+                if state.remote.preferences.lock().unwrap().limit > 0 {
+                    for start in (0..buf.len()).step_by(65536) {
+                        let end = (start + 65536).min(buf.len());
+                        let rate = state.remote.preferences.lock().unwrap().limit;
+                        if rate > 0 {
+                            let wait = crate::wire::reserve(&state.remote, rate, end - start);
+                            std::thread::sleep(wait);
+                        }
+                        if push.blocking_send(Ok(buf.slice(start..end))).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
             let failed = data.is_err();
             if push
                 .blocking_send(data.map_err(std::io::Error::other))
@@ -89,16 +123,21 @@ pub async fn upload(
         }
     });
     let mut req = Request::put(url);
-    if pipeline {
+    if wire_len < len {
+        req = req.header("X-Ferry-Zlib", "1")
+    } else if pipeline {
         req = req.header("X-Ferry-Pipeline", "1")
     }
     let req = req
         .header("Host", "localhost")
-        .header("Content-Length", len)
+        .header("Content-Length", wire_len)
         .header("X-Chunk-SHA256", hashes)
         .body(Upload::Pipeline(rx))
         .map_err(fail)?;
-    let reply = exchange(tx, req).await?;
+    let mut reply = exchange(tx, req).await?;
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("saved".into(), (len - wire_len).into());
+    }
     task.await.map_err(fail)?;
     Ok(reply)
 }
@@ -202,7 +241,7 @@ pub struct Sink {
     last: Option<String>,
     samples: Vec<(Instant, u64)>,
 }
-fn file_key(f: &File) -> R<String> {
+pub fn file_key(f: &File) -> R<String> {
     use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -264,6 +303,11 @@ impl Sink {
         }
         let guards = lock_dir(&root)?;
         let mut c = j.checkpoint.clone();
+        if let Some(key) = &c.folder_key {
+            if file_key(guards.last().ok_or("폴더 없음")?)? != *key {
+                return Err("수신 폴더 변경".into());
+            }
+        }
         let fresh = c.part.is_empty();
         if fresh {
             c.root = root.clone();

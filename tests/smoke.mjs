@@ -86,6 +86,10 @@ try {
   }
   await p.setViewportSize({ width: 1152, height: 768 });
   await p.getByTitle("설정").click();
+  await p.getByLabel("전체 송신 속도").selectOption("5");
+  await p.getByLabel("연결 복구 시 자동 이어받기").check();
+  assert.equal(await p.getByLabel("전체 송신 속도").inputValue(), "5");
+  assert(await p.getByLabel("연결 복구 시 자동 이어받기").isChecked());
   await p.getByLabel("동시에 보내기").selectOption("3");
   await p.getByLabel("동시에 받기").selectOption("2");
   await p.getByRole("switch").last().check();

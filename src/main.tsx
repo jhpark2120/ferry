@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import {
+  ClipboardPaste,
   Send,
   Inbox,
   Activity,
@@ -138,7 +139,13 @@ function Contents({ data }: { data: Picked | Job }) {
     </details>
   );
 }
-type Options = { send: number; receive: number; alerts: boolean };
+type Options = {
+  send: number;
+  receive: number;
+  alerts: boolean;
+  limit: number;
+  resume: boolean;
+};
 type Prefs = { options: Options; startup: boolean };
 function App() {
   type Probe = { ping: number; up: number; down: number };
@@ -160,7 +167,7 @@ function App() {
     }
   }
   const [prefs, setPrefs] = useState<Prefs>({
-    options: { send: 1, receive: 1, alerts: true },
+    options: { send: 1, receive: 1, alerts: true, limit: 0, resume: false },
     startup: false,
   });
   const [saving, setSaving] = useState(false);
@@ -216,10 +223,24 @@ function App() {
   );
   const [home, setHome] = useState(Number(localStorage.start || 0));
   type Panel = {
+    watch?: {
+      peer: string;
+      name: string;
+      root: string;
+      note: string;
+      active: boolean;
+    };
+    explorer: boolean;
     net: Net;
     listener: string;
     off: boolean;
-    pins: { id: string; name: string; fingerprint: string }[];
+    pins: {
+      id: string;
+      name: string;
+      fingerprint: string;
+      folder?: string;
+      auto: boolean;
+    }[];
     pair: {
       token: string;
       peer: string;
@@ -232,6 +253,72 @@ function App() {
   };
   const [panel, setPanel] = useState<Panel>();
   const [forget, setForget] = useState("");
+  const [shortcut, setShortcut] = useState(false);
+  const [allow, setAllow] = useState("");
+  async function explorer(enabled?: boolean) {
+    try {
+      setShortcut(
+        demo ? !!enabled : await invoke<boolean>("explorer", { enabled }),
+      );
+    } catch (e) {
+      notify(e);
+    }
+  }
+  async function watch(action: string, id: string) {
+    setSaving(true);
+    try {
+      await invoke("watch", {
+        action,
+        id,
+        cert: panel?.pins.find((p) => p.id === id)?.fingerprint ?? "",
+      });
+      await reload();
+    } catch (e) {
+      notify(e);
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function destination(p: Panel["pins"][number], action: string) {
+    setSaving(true);
+    try {
+      await invoke("destination", { id: p.id, cert: p.fingerprint, action });
+      setAllow("");
+      await reload();
+    } catch (e) {
+      notify(e);
+    } finally {
+      setSaving(false);
+    }
+  }
+  useEffect(() => {
+    if (!demo) explorer();
+  }, []);
+  useEffect(() => {
+    if (!busy && panel?.explorer) {
+      go(0);
+      setPanel({ ...panel, explorer: false });
+      prepare(false, false, "explorer");
+    }
+  }, [busy, panel?.explorer]);
+  useEffect(() => {
+    function paste(e: KeyboardEvent) {
+      if (
+        page === 0 &&
+        !busy &&
+        !picked &&
+        !demo &&
+        e.ctrlKey &&
+        e.key.toLowerCase() === "v" &&
+        !e.repeat
+      ) {
+        e.preventDefault();
+        prepare(false, false, "clipboard");
+      }
+    }
+    window.addEventListener("keydown", paste);
+    return () => window.removeEventListener("keydown", paste);
+  }, [busy, page, picked]);
   const pair = panel?.pair;
   const pairNote = useRef("");
   async function reload() {
@@ -398,10 +485,11 @@ function App() {
         ),
       );
   }, [Math.floor(time)]);
-  async function prepare(dropEvent: boolean, folder = false) {
+  async function prepare(dropEvent: boolean, folder = false, source?: string) {
     setBusy(true);
     try {
       const result = await invoke<Picked | null>("prepare", {
+        source,
         dropEvent,
         folder,
       });
@@ -694,7 +782,7 @@ function App() {
           ) : (
             <div className="stage">
               <FlaskConical />
-              <span title="Ferry 1.1 · 완전히 종료하려면 설정 또는 트레이에서 Ferry 종료를 선택하세요.">
+              <span title="Ferry 1.2 · 완전히 종료하려면 설정 또는 트레이에서 Ferry 종료를 선택하세요.">
                 닫으면 트레이로
               </span>
             </div>
@@ -831,7 +919,7 @@ function App() {
                     <p>
                       {demo
                         ? "선택한 기기로 안전하게 전송합니다"
-                        : "여러 항목 선택 가능 · SHA-256 무결성 검사"}
+                        : "Ctrl+V로 파일, 이미지, 텍스트 붙여넣기"}
                     </p>
                     <div className="flex gap-2">
                       <Button onClick={choose} disabled={busy}>
@@ -849,6 +937,19 @@ function App() {
                       >
                         <FolderOpen />
                         폴더 선택
+                      </Button>
+                      <Button
+                        disabled={busy}
+                        variant="outline"
+                        title="복사한 텍스트, 이미지 또는 파일 가져오기 (Ctrl+V)"
+                        onClick={() =>
+                          demo
+                            ? notify("Windows 앱에서 사용할 수 있습니다.")
+                            : prepare(false, false, "clipboard")
+                        }
+                      >
+                        <ClipboardPaste />
+                        붙여넣기
                       </Button>
                     </div>
                   </>
@@ -976,7 +1077,9 @@ function App() {
                 </h1>
                 <div className="secure">
                   <ShieldCheck />
-                  건별 승인
+                  {panel?.pins.some((p) => p.auto)
+                    ? "기기별 승인"
+                    : "건별 승인"}
                 </div>
               </div>
               {request ? (
@@ -1244,6 +1347,18 @@ function App() {
                     {j.path && ["done", "error"].includes(j.phase) && (
                       <p>{j.path}</p>
                     )}
+                    {!!(j.reused || j.saved) && (
+                      <p>
+                        {[
+                          j.reused
+                            ? "기존 데이터 재사용 " + bytes(j.reused)
+                            : "",
+                          j.saved ? "압축 절감 " + bytes(j.saved) : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
+                    )}
                     {j.hash && <small>SHA-256 · {j.hash}</small>}
                   </section>
                 ))}
@@ -1289,6 +1404,115 @@ function App() {
                     <option value="dark">어둡게</option>
                   </select>
                 </label>
+                <h2>빠른 전송</h2>
+                <label>
+                  탐색기 보내기에 Ferry 추가
+                  <input
+                    className="os-toggle"
+                    role="switch"
+                    type="checkbox"
+                    checked={shortcut}
+                    onChange={(e) => explorer(e.target.checked)}
+                  />
+                </label>
+                <p>
+                  우클릭 → 추가 옵션 표시 → 보내기 → Ferry를 선택하세요. 앱을
+                  옮기거나 제거하기 전에 꺼 주세요.
+                </p>
+                <label>
+                  연결 복구 시 자동 이어받기
+                  <input
+                    className="os-toggle"
+                    role="switch"
+                    type="checkbox"
+                    checked={prefs.options.resume}
+                    disabled={saving}
+                    onChange={(e) =>
+                      configure({
+                        options: { ...prefs.options, resume: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+                <p>
+                  이번 실행 중 끊긴 송신을 최대 5회 재시도합니다. 일시정지한
+                  작업은 제외됩니다.
+                </p>
+                <label>
+                  전체 송신 속도
+                  <select
+                    disabled={saving}
+                    value={prefs.options.limit}
+                    onChange={(e) =>
+                      configure({
+                        options: {
+                          ...prefs.options,
+                          limit: Number(e.target.value),
+                        },
+                      })
+                    }
+                  >
+                    {[0, 1, 2, 5, 10, 20, 50, 100, 200].map((n) => (
+                      <option value={n} key={n}>
+                        {n ? n + " MiB/s" : "제한 없음"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <h2>폴더 동기화</h2>
+                <p>
+                  앱 실행 중 60초마다 원본을 확인합니다. 변경되면 받는 PC에 새
+                  버전으로 저장하며 이전 버전은 유지합니다. 하위 폴더와 숨김
+                  파일도 포함됩니다.
+                </p>
+                {panel?.watch ? (
+                  <div className="pair-box">
+                    <b>
+                      {panel.watch.name} · {panel.watch.note}
+                    </b>
+                    <small style={{ overflowWrap: "anywhere" }}>
+                      {panel.watch.root}
+                    </small>
+                    <p>
+                      {panel.watch.active
+                        ? "중지해도 이미 등록된 전송은 전송 관리에 남습니다."
+                        : "시작을 누르면 위 폴더의 전체 내용을 이 기기로 보냅니다."}
+                    </p>
+                    <div className="pair-actions">
+                      <Button
+                        disabled={saving}
+                        variant="outline"
+                        onClick={() => watch("stop", panel.watch!.peer)}
+                      >
+                        {panel.watch.active ? "동기화 중지" : "취소"}
+                      </Button>
+                      {!panel.watch.active && (
+                        <Button
+                          disabled={saving}
+                          onClick={() => watch("start", panel.watch!.peer)}
+                        >
+                          동기화 시작
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ) : panel?.pins.length ? (
+                  panel.pins.map((p) => (
+                    <label key={p.id}>
+                      {p.name}
+                      <Button
+                        variant="outline"
+                        disabled={saving}
+                        onClick={() => watch("choose", p.id)}
+                      >
+                        <FolderOpen />
+                        원본 폴더 선택
+                      </Button>
+                    </label>
+                  ))
+                ) : (
+                  <p>먼저 보내기에서 기기를 페어링하세요.</p>
+                )}
                 <h2>전송 대기열</h2>
                 <p>
                   한도를 낮춰도 이미 시작한 작업은 계속됩니다. 앱을 다시 열면
@@ -1428,8 +1652,8 @@ function App() {
                 </button>
                 <h2>수신 보안</h2>
                 <p>
-                  모든 요청을 직접 승인합니다. 같은 이름의 파일은 새 이름으로
-                  저장합니다.
+                  기본값은 직접 승인입니다. 자동 수신은 신뢰하는 기기에만
+                  켜세요. 같은 이름의 파일은 새 이름으로 저장합니다.
                 </p>
                 {!demo && panel && (
                   <>
@@ -1453,6 +1677,69 @@ function App() {
                       <div key={p.id} className="pair-box">
                         <b>{p.name}</b>
                         <small>SHA-256 · {p.fingerprint}</small>
+                        <small style={{ overflowWrap: "anywhere" }}>
+                          {p.folder || "수락할 때 폴더 선택"}
+                        </small>
+                        <div className="pair-actions">
+                          <Button
+                            disabled={saving}
+                            variant="outline"
+                            onClick={() => destination(p, "choose")}
+                          >
+                            {p.folder ? "폴더 변경" : "저장 폴더 지정"}
+                          </Button>
+                          {p.folder && (
+                            <button
+                              disabled={saving}
+                              className="link"
+                              onClick={() => destination(p, "clear")}
+                            >
+                              초기화
+                            </button>
+                          )}
+                        </div>
+                        {p.folder && (
+                          <>
+                            <label>
+                              자동 수신
+                              <input
+                                className="os-toggle"
+                                type="checkbox"
+                                role="switch"
+                                disabled={saving}
+                                checked={p.auto}
+                                onChange={() =>
+                                  p.auto
+                                    ? destination(p, "off")
+                                    : setAllow(p.id)
+                                }
+                              />
+                            </label>
+                            {!p.auto && allow === p.id && (
+                              <>
+                                <p>
+                                  이 기기에서 보낸 모든 파일을 승인 없이
+                                  저장합니다. 시작프로그램이나 실행 경로가 아닌
+                                  수신 전용 폴더인지 확인하세요.
+                                </p>
+                                <div className="pair-actions">
+                                  <Button
+                                    variant="outline"
+                                    onClick={() => setAllow("")}
+                                  >
+                                    취소
+                                  </Button>
+                                  <Button
+                                    disabled={saving}
+                                    onClick={() => destination(p, "on")}
+                                  >
+                                    자동 수신 허용
+                                  </Button>
+                                </div>
+                              </>
+                            )}
+                          </>
+                        )}
                         {forget === p.id ? (
                           <div className="pair-actions">
                             <Button

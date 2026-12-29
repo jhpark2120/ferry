@@ -136,6 +136,14 @@ pub fn open_source(p: &Path) -> R<File> {
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Job {
+    #[serde(default)]
+    pub reused: u64,
+    #[serde(default)]
+    pub saved: u64,
+    #[serde(skip)]
+    pub retry_at: u64,
+    #[serde(skip)]
+    pub attempts: u8,
     pub id: String,
     pub name: String,
     pub peer: String,
@@ -173,6 +181,8 @@ pub struct Job {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Checkpoint {
     #[serde(default)]
+    pub folder_key: Option<String>,
+    #[serde(default)]
     pub tree: Vec<(String, String, bool)>,
     pub root: PathBuf,
     pub part: String,
@@ -183,6 +193,10 @@ pub type Shared = Arc<Mutex<Job>>;
 impl Job {
     pub fn new(name: String, size: u64, hash: String) -> Self {
         Self {
+            reused: 0,
+            saved: 0,
+            retry_at: 0,
+            attempts: 0,
             id: uuid::Uuid::new_v4().to_string(),
             name,
             size,

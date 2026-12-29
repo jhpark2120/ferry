@@ -1,10 +1,11 @@
 [package]
 name = "ferry"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]
+flate2 = "1"
 tauri-plugin-notification = '2'
 tauri-plugin-autostart = '2'
 unicode-normalization = "0.1"

@@ -24,6 +24,8 @@ export type Job = {
   folders?: number;
   peer: string;
   peer_id?: string;
+  reused?: number;
+  saved?: number;
   batch_bytes?: number;
   ack_ms?: number;
   commit_ms?: number | null;

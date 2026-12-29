@@ -37,6 +37,8 @@ pub struct Pair {
 }
 #[derive(Default)]
 pub struct Remote {
+    pub watch: Mutex<Option<crate::smart::Watch>>,
+    pace: Mutex<Option<Instant>>,
     pub preferences: Mutex<crate::queue::Preferences>,
     pub refresh: std::sync::atomic::AtomicBool,
     pub net: Mutex<Net>,
@@ -44,6 +46,14 @@ pub struct Remote {
     pub listener: Mutex<String>,
     pub disabled: std::sync::atomic::AtomicBool,
     pub rates: Mutex<std::collections::HashMap<String, Vec<Instant>>>,
+}
+pub fn reserve(remote: &Remote, rate: u16, bytes: usize) -> Duration {
+    let mut clock = remote.pace.lock().unwrap();
+    let now = Instant::now();
+    let next = clock.unwrap_or(now).max(now)
+        + Duration::from_secs_f64(bytes as f64 / (rate as f64 * 1048576.0));
+    *clock = Some(next);
+    next - now
 }
 impl Remote {
     pub fn off(&self) -> bool {
@@ -338,6 +348,15 @@ pub fn insert(s: &State, mut j: Job, plan: &Plan) -> R<Shared> {
 fn stop(s: &State, job: &Shared, reason: &str) {
     let mut j = job.lock().unwrap();
     if j.running() || j.phase == "queued" {
+        if !j.received
+            && matches!(j.phase.as_str(), "sending" | "reconnecting")
+            && j.attempts < 5
+            && s.remote.preferences.lock().unwrap().resume
+        {
+            j.retry_at = now() + (5 << j.attempts)
+        } else {
+            j.retry_at = 0
+        }
         j.phase = if !j.binding.is_empty()
             && j.phase != "committing"
             && !matches!(j.phase.as_str(), "queued" | "pending" | "preparing")
@@ -406,7 +425,30 @@ pub fn revoke(s: &State, n: &Net, d: &Device) -> R<()> {
             }
         }
     }
+    {
+        let mut slot = s.remote.watch.lock().unwrap();
+        if slot.as_ref().is_some_and(|w| w.peer == d.id) {
+            slot.take();
+        }
+    }
+    crate::comfort::clear(&s.book, &n.scope, &d.id)?;
     s.book.remove(&n.scope, &d.id)
+}
+pub fn automatic(s: &State, job: &Shared) -> R<()> {
+    let j = job.lock().unwrap().clone();
+    if !j.received || j.phase != "pending" || j.binding.is_empty() {
+        return Ok(());
+    }
+    let (n, d) = lookup(s, &j.peer_id)?;
+    let cert = pin(s, &n, &d)?;
+    if let Some((path, key, true)) = crate::comfort::rule(&s.book, &n.scope, &d.id, &digest(&cert))?
+    {
+        let plan = s.book.plan(&j.id)?;
+        if make_offer(&j, &plan, false).binding(&n, &d, &cert)? == j.binding {
+            crate::comfort::accept(s, job, path, Some(key))?;
+        }
+    }
+    Ok(())
 }
 pub fn restart(s: &State, job: &Shared, received: bool, binding: &str) -> R<()> {
     let jobs = s.jobs.lock().unwrap();
@@ -422,12 +464,15 @@ pub fn restart(s: &State, job: &Shared, received: bool, binding: &str) -> R<()> 
     {
         return Err("전송 기록 또는 상대 기기가 달라졌습니다.".into());
     }
+    j.retry_at = 0;
     j.phase = "reconnecting".into();
     j.path.clear();
     j.history.clear();
     s.book.save(&j)
 }
+mod delta;
 struct Session {
+    previous: std::sync::OnceLock<Option<delta::Previous>>,
     job: Option<Shared>,
     sink: Option<Sink>,
     last: Instant,
@@ -487,7 +532,11 @@ impl Session {
             j.id = offer.id;
             j.peer_id = d.id.clone();
             j.peer = format!("{} · {}", d.name, d.ip);
-            self.job = Some(insert(s, j, &plan)?);
+            let job = insert(s, j, &plan)?;
+            if job.lock().unwrap().phase == "pending" {
+                let _ = automatic(s, &job);
+            }
+            self.job = Some(job);
             return Ok(r#"{"state":"pending"}"#.into());
         }
         let job = self.job.as_ref().ok_or("승인 필요")?.clone();
@@ -499,7 +548,7 @@ impl Session {
         let base = format!("/v1/transfers/{id}");
         if path == base && method == "GET" {
             let j = job.lock().unwrap();
-            return Ok(serde_json::json!({"state":if j.phase=="queued"{"pending"}else{&j.phase},"max_batch":MAX_BATCH,"pipeline":WINDOW,"waiting":j.phase=="queued","committed_bytes":j.bytes}).to_string());
+            return Ok(serde_json::json!({"state":if j.phase=="queued"{"pending"}else{&j.phase},"max_batch":MAX_BATCH,"smart":true,"pipeline":WINDOW,"waiting":j.phase=="queued","committed_bytes":j.bytes}).to_string());
         }
         if method == "POST" && path == format!("{base}/cancel") {
             let mut j = job.lock().unwrap();
@@ -515,6 +564,9 @@ impl Session {
         }
         if phase != "sending" {
             return Err("승인 필요".into());
+        }
+        if method == "POST" && path == format!("{base}/reuse") {
+            return self.reuse(s, d, &job, &body);
         }
         if self.sink.is_none() {
             let dest = s
@@ -641,6 +693,7 @@ async fn receive(tls: Channel, s: State, n: Net, d: Device, cert: Vec<u8>) -> R<
     let session = Arc::new(Mutex::new(Session {
         job: None,
         sink: None,
+        previous: Default::default(),
         last: Instant::now(),
     }));
     let (st, ctx, peer) = (s.clone(), session.clone(), d.clone());
@@ -695,6 +748,10 @@ async fn receive(tls: Channel, s: State, n: Net, d: Device, cert: Vec<u8>) -> R<
                         return pipeline(r, ctx, st, scope, peer, proof, sha).await;
                     }
                 }
+                let encoded = method == "PUT" && r.headers().contains_key("x-ferry-zlib");
+                if encoded && sha.len() != 64 {
+                    return Err("압축 블록 오류".into());
+                }
                 let cap = if method == "PUT" {
                     let parts = sha.split(',').count();
                     if parts > MAX_BATCH
@@ -741,6 +798,11 @@ async fn receive(tls: Channel, s: State, n: Net, d: Device, cert: Vec<u8>) -> R<
                     if st.remote.off() || !trusted(&st, &scope, &peer, &proof) {
                         return Err("신뢰 해제".into());
                     }
+                    let body = if encoded {
+                        Bytes::from(crate::smart::unpack(&body)?)
+                    } else {
+                        body
+                    };
                     ctx.lock()
                         .unwrap()
                         .process(&st, &peer, &method, &path, body, &sha)
@@ -804,6 +866,7 @@ pub async fn retry(s: State, job: Shared) -> R<()> {
         _ => {
             let e = "원본이 변경되었거나 읽을 수 없습니다. 원본을 복구하거나 새로 보내세요.";
             stop(&s, &job, e);
+            job.lock().unwrap().retry_at = 0;
             return Err(e.into());
         }
     };
@@ -931,6 +994,9 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
     let mut batch = 1usize;
     let mut limit = 1usize;
     let mut piped = false;
+    let mut smart = false;
+    let mut reuse = true;
+    let mut misses = 0usize;
     let mut samples = std::collections::VecDeque::new();
     let mut approved = false;
     loop {
@@ -992,6 +1058,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
                 .as_u64()
                 .unwrap_or(1)
                 .clamp(1, MAX_BATCH as u64) as usize;
+            smart = status["smart"] == true;
             if let Some(v) = status["pipeline"].as_u64() {
                 limit = v.clamp(1, WINDOW as u64) as usize;
                 piped = true;
@@ -1016,6 +1083,60 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
                 s.book.save(&j)?
             }
             continue;
+        }
+        if smart && reuse && misses == 0 && (nbytes < info.size || info.size == 0) {
+            let count = (info.size - nbytes).div_ceil(CHUNK as u64).min(64) as usize;
+            let hashes = f.hash_list(index, count)?;
+            let reply = timeout(
+                Duration::from_secs(3600),
+                call(
+                    &mut tx,
+                    "POST",
+                    &format!("{base}/reuse"),
+                    serde_json::to_vec(&(nbytes, hashes)).map_err(fail)?,
+                ),
+            )
+            .await
+            .map_err(fail)??;
+            if matches!(reply["state"].as_str(), Some("paused" | "cancelled")) {
+                approved = false;
+                continue;
+            }
+            if reply["duplicate"] == true && reply["committed_bytes"] == info.size {
+                let mut j = job.lock().unwrap();
+                if j.phase == "cancelled" {
+                    return Ok(());
+                }
+                j.phase = "done".into();
+                j.bytes = info.size;
+                j.reused = info.size;
+                s.book.save(&j)?;
+                return Ok(());
+            }
+            reuse = reply["available"] == true;
+            if reuse {
+                let end = reply["committed_bytes"]
+                    .as_u64()
+                    .ok_or("재사용 위치 오류")?;
+                if end < nbytes
+                    || end > info.size
+                    || end - nbytes > (count * CHUNK) as u64
+                    || (end != info.size && end % CHUNK as u64 != 0)
+                {
+                    return Err("블록 위치 오류".into());
+                }
+                misses = reply["misses"].as_u64().unwrap_or(1).clamp(0, count as u64) as usize;
+                if end > nbytes {
+                    let mut j = job.lock().unwrap();
+                    j.bytes = end;
+                    j.reused += end - nbytes;
+                    index = (end as usize).div_ceil(CHUNK);
+                    samples.clear();
+                    Book::save_on(&progress, &j)?;
+                    continue;
+                }
+                misses = misses.max(1);
+            }
         }
         if nbytes == info.size {
             {
@@ -1057,6 +1178,12 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
             s.book.save(&j)?;
             return Ok(());
         }
+        if misses > 0 {
+            batch = batch.min(misses)
+        }
+        if (smart && f.compress) || s.remote.preferences.lock().unwrap().limit > 0 {
+            batch = 1;
+        }
         let len = (info.size - nbytes).min((CHUNK * batch) as u64) as usize;
         if samples.is_empty() {
             samples.push_back((Instant::now(), nbytes))
@@ -1066,7 +1193,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
         }
         let started = Instant::now();
         let reply = timeout(
-            Duration::from_secs(90),
+            Duration::from_secs(240),
             upload(
                 &mut tx,
                 &format!("{base}/files/1/chunks/{index}"),
@@ -1074,6 +1201,8 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
                 nbytes,
                 len,
                 piped,
+                smart && f.compress,
+                s.clone(),
             ),
         )
         .await
@@ -1100,6 +1229,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
         if info.name == "중단 시험" && index == 0 && offer.resume {
             panic!("이미 확인된 청크 재전송")
         }
+        misses = misses.saturating_sub(len.div_ceil(CHUNK));
         index += len.div_ceil(CHUNK);
         batch = next_batch(batch, limit, started.elapsed());
         samples.push_back((Instant::now(), sum));
@@ -1109,6 +1239,7 @@ async fn send_inner(s: &State, n: Net, d: Device, source: Stream, job: &Shared) 
         let (then, b) = samples[0];
         let mut j = job.lock().unwrap();
         j.bytes = sum;
+        j.saved += reply["saved"].as_u64().unwrap_or(0);
         j.batch_bytes = len;
         j.commit_ms = reply["commit_ms"].as_u64();
         j.ack_ms = started.elapsed().as_millis() as u64;

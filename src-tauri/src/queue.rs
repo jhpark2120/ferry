@@ -6,6 +6,10 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Preferences {
+    #[serde(default)]
+    pub limit: u16,
+    #[serde(default)]
+    pub resume: bool,
     pub send: u8,
     pub receive: u8,
     pub alerts: bool,
@@ -13,6 +17,8 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            limit: 0,
+            resume: false,
             send: 1,
             receive: 1,
             alerts: true,
@@ -21,6 +27,9 @@ impl Default for Preferences {
 }
 impl Preferences {
     fn validate(self) -> R<Self> {
+        if self.limit > 1024 {
+            return Err("속도 범위 오류".into());
+        }
         if !(1..=3).contains(&self.send) || !(1..=3).contains(&self.receive) {
             return Err("방향별 동시 전송은 1~3개입니다.".into());
         }
@@ -164,6 +173,33 @@ fn events(s: &AppState, seen: &mut HashMap<String, String>) -> Vec<&'static str>
     }
     out
 }
+pub(crate) fn due(s: &AppState) -> Option<Shared> {
+    let list = s.jobs.lock().unwrap();
+    let enabled = s.remote.preferences.lock().unwrap().resume;
+    if enabled && !available(s, &list, false) {
+        return None;
+    }
+    let net = s.remote.net.lock().unwrap().clone();
+    for job in list.iter() {
+        let mut j = job.lock().unwrap();
+        if !enabled {
+            j.retry_at = 0;
+            continue;
+        }
+        if !j.received
+            && j.phase == "disconnected"
+            && j.retry_at != 0
+            && j.retry_at <= now()
+            && j.expires > now()
+            && net.peers.iter().any(|d| d.id == j.peer_id && d.online)
+        {
+            j.retry_at = 0;
+            j.attempts += 1;
+            return Some(job.clone());
+        }
+    }
+    None
+}
 pub fn start(app: AppHandle, s: Arc<AppState>) {
     let mut seen = HashMap::new();
     events(&s, &mut seen);
@@ -173,7 +209,12 @@ pub fn start(app: AppHandle, s: Arc<AppState>) {
                 tauri::async_runtime::spawn(crate::wire::launch_queued(s.clone(), job));
             }
             if !s.remote.off() {
-                let _ = claim(&s, true);
+                if let Ok(Some(j)) = claim(&s, true) {
+                    let _ = crate::wire::automatic(&s, &j);
+                }
+            }
+            if let Some(job) = due(&s) {
+                tauri::async_runtime::spawn(crate::wire::retry(s.clone(), job));
             }
             let changes = events(&s, &mut seen);
             let enabled = s.remote.preferences.lock().unwrap().alerts;

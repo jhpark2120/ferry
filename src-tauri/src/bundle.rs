@@ -187,6 +187,7 @@ impl Plan {
             return Err("원본을 확인하세요.".into());
         }
         let mut data = Stream {
+            compress: false,
             starts,
             reader: Default::default(),
             pool: Default::default(),
@@ -207,6 +208,10 @@ impl Plan {
                 .map_err(fail)?;
             for off in (0..size).step_by(CHUNK) {
                 let chunk = data.read(off, (size - off).min(CHUNK as u64) as usize)?;
+                if off == 0 && chunk.len() >= 1024 {
+                    let sample = &chunk[..chunk.len().min(32768)];
+                    data.compress = crate::smart::pack(sample).is_some();
+                }
                 send.send(chunk.clone()).map_err(fail)?;
                 data.hashes.push(Sha256::digest(&chunk).into());
             }
@@ -233,6 +238,7 @@ impl Drop for Buffer {
     }
 }
 pub struct Stream {
+    pub compress: bool,
     reader: std::sync::Mutex<Option<(u64, File, u64)>>,
     pool: Pool,
     starts: Vec<(u64, PathBuf, u64)>,

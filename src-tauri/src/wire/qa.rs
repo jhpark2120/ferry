@@ -2,6 +2,7 @@ use super::*;
 use std::{collections::HashMap, fs, path::Path};
 fn make(dir: &Path, a: bool) -> State {
     let book = Book(dir.join("jobs.db"));
+    crate::comfort::init(&book).unwrap();
     book.setup_identity().unwrap();
     let (me, other) = if a {
         ("127.0.0.1", "127.0.0.2")
@@ -82,20 +83,52 @@ async fn worker(dir: PathBuf, a: bool) {
         assert!(s.jobs.lock().unwrap().is_empty());
         eprintln!("PROBE {values}");
     }
-    for round in 0..3 {
+    let comfort = std::env::var_os("FERRY_COMFORT_TEST").is_some();
+    let rounds = if comfort { 6 } else { 3 };
+    for round in 0..rounds {
         let length = if round == 0 { CHUNK + 345 } else { total };
-        let name = format!("자료{round}.bin");
+        let name = format!("자료{}.bin", round.min(2));
         let path = home.join(&name);
-        if a == (round != 2) {
-            let data = vec![round as u8; length];
+        if a == (round < 2) {
+            let mut data = vec![round.min(2) as u8; length];
+            if round >= 3 {
+                data[length - 1] = 23
+            }
+            if round == 5 {
+                let mut x = 56789u32;
+                for v in &mut data {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    *v = x as u8;
+                }
+            }
             fs::write(&path, &data).unwrap();
             let mut j = Job::new(name, data.len() as u64, digest(&data));
             j.received = false;
             let (_, plan) = Plan::scan(vec![path.clone()]).unwrap();
             let stream = plan.stream(j.size).unwrap();
             let shared = outgoing(&s, &n, &d, j, plan).unwrap();
+            if comfort && round == 2 {
+                s.remote.preferences.lock().unwrap().limit = 2;
+            }
             let begin = Instant::now();
             send(s.clone(), n.clone(), d.clone(), stream, shared.clone()).await;
+            if comfort && round == 2 {
+                assert!(shared.lock().unwrap().saved > 0);
+            }
+            if round == 3 {
+                assert_eq!(
+                    shared.lock().unwrap().reused,
+                    ((length - 1) / CHUNK * CHUNK) as u64
+                );
+            }
+            if round == 4 {
+                assert_eq!(shared.lock().unwrap().reused, length as u64);
+            }
+            if round == 5 {
+                assert!(begin.elapsed() >= Duration::from_millis(1900));
+            }
             if bench && round > 0 {
                 let elapsed = begin.elapsed().as_secs_f64();
                 eprintln!(
@@ -114,21 +147,45 @@ async fn worker(dir: PathBuf, a: bool) {
         } else {
             wait(|| s.jobs.lock().unwrap().len() > round).await;
             let j = s.jobs.lock().unwrap()[0].clone();
-            assert!(!path.exists());
-            assert_eq!(j.lock().unwrap().bytes, 0);
-            if round == 0 {
-                j.lock().unwrap().step("reject").unwrap()
-            } else {
-                let mut x = j.lock().unwrap();
-                s.selected
-                    .lock()
-                    .unwrap()
-                    .insert(x.id.clone(), home.clone());
-                x.step("accept").unwrap();
-                drop(x);
+            if comfort && round >= 2 {
                 wait(|| !j.lock().unwrap().running()).await;
-                assert_eq!(fs::read(path).unwrap(), vec![round as u8; length]);
+                assert_eq!(j.lock().unwrap().phase, "done");
+                assert_eq!(fs::read(&path).unwrap(), vec![2u8; length]);
+                if round == 3 || round == 4 {
+                    let mut expected = vec![2u8; length];
+                    expected[length - 1] = 23;
+                    assert_eq!(fs::read(home.join("자료2 (1).bin")).unwrap(), expected);
+                    assert!(!home.join("자료2 (2).bin").exists());
+                }
+            } else {
+                assert!(!path.exists());
+                assert_eq!(j.lock().unwrap().bytes, 0);
+                if round == 0 {
+                    j.lock().unwrap().step("reject").unwrap()
+                } else {
+                    crate::comfort::accept(&s, &j, home.clone(), None).unwrap();
+                    wait(|| !j.lock().unwrap().running()).await;
+                    assert_eq!(fs::read(path).unwrap(), vec![round as u8; length]);
+                }
             }
+        }
+        if comfort && round == 1 && a {
+            let key = crate::lab::file_key(lock_dir(&home).unwrap().last().unwrap()).unwrap();
+            s.book
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO destinations VALUES(?,?,?,?,?,1)",
+                    rusqlite::params![
+                        n.scope,
+                        d.id,
+                        digest(&pin(&s, &n, &d).unwrap()),
+                        home.to_str().unwrap(),
+                        key
+                    ],
+                )
+                .unwrap();
+            s.remote.preferences.lock().unwrap().resume = true;
         }
         fs::write(home.join(round.to_string()), []).unwrap();
         wait(|| {
@@ -155,18 +212,25 @@ async fn worker(dir: PathBuf, a: bool) {
         assert_eq!(job.lock().unwrap().phase, "disconnected");
         assert_eq!(job.lock().unwrap().bytes, 0);
         wait(|| dir.join("B/reload").exists()).await;
-        *s.jobs.lock().unwrap() = s.book.load().unwrap();
-        let restored = s.jobs.lock().unwrap()[0].clone();
+        let restored = if comfort {
+            assert!(job.lock().unwrap().retry_at > 0);
+            wait(|| job.lock().unwrap().retry_at <= now()).await;
+            crate::queue::due(&s).unwrap()
+        } else {
+            *s.jobs.lock().unwrap() = s.book.load().unwrap();
+            s.jobs.lock().unwrap()[0].clone()
+        };
         retry(s.clone(), restored.clone()).await.unwrap();
         wait(|| !restored.lock().unwrap().running()).await;
         assert_eq!(restored.lock().unwrap().phase, "done");
         fs::write(home.join("complete"), []).unwrap();
     } else {
-        wait(|| s.jobs.lock().unwrap().len() == 4).await;
+        wait(|| s.jobs.lock().unwrap().len() == rounds + 1).await;
         let job = s.jobs.lock().unwrap()[0].clone();
         {
             let mut j = job.lock().unwrap();
             assert_eq!((j.files, j.folders), (2, 3));
+            j.checkpoint.root = home.clone();
             s.selected
                 .lock()
                 .unwrap()
@@ -182,6 +246,21 @@ async fn worker(dir: PathBuf, a: bool) {
         assert!(tree.join("하위/빈 폴더").is_dir());
         assert_eq!(fs::read(tree.join("하위/자료.bin")).unwrap(), data);
         assert_eq!(fs::metadata(tree.join("비어있음")).unwrap().len(), 0);
+    }
+    if comfort {
+        if a {
+            wait(|| dir.join("B/synced").exists()).await;
+            for (name, tail) in [("Sync", 0), ("Sync (1)", 1)] {
+                let mut data = vec![53; CHUNK + 1];
+                data[CHUNK] = tail;
+                assert_eq!(fs::read(home.join(name).join("data.bin")).unwrap(), data);
+            }
+        } else {
+            let src = home.join("Sync");
+            fs::create_dir(&src).unwrap();
+            crate::smart::exercise_watch(&s, src).await;
+            fs::write(home.join("synced"), []).unwrap();
+        }
     }
     s.book.remove(&n.scope, &d.id).unwrap();
     assert!(pin(&s, &n, &d).is_err());
@@ -217,6 +296,7 @@ fn no_offer_before_approval() {
     let mut session = Session {
         job: None,
         sink: None,
+        previous: Default::default(),
         last: Instant::now(),
     };
     let j = Job::new("test".into(), 0, digest(&[]));
@@ -304,6 +384,7 @@ fn resume_checks_identity_manifest_expiry_and_revocation() {
         let mut session = Session {
             job: None,
             sink: None,
+            previous: Default::default(),
             last: Instant::now(),
         };
         session.process(

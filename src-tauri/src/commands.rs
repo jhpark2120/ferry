@@ -10,6 +10,8 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+#[derive(Default)]
+struct Explorer(Mutex<Option<Vec<PathBuf>>>);
 struct Dropped(Mutex<Option<Vec<PathBuf>>>);
 #[derive(Default)]
 struct Selection(Mutex<Option<(Pick, Plan)>>);
@@ -21,14 +23,16 @@ fn network(s: State<'_, Arc<AppState>>) -> tailscale::Net {
     s.remote.net.lock().unwrap().clone()
 }
 #[tauri::command]
-fn panel(s: State<'_, Arc<AppState>>) -> R<serde_json::Value> {
+fn panel(explorer: State<'_, Explorer>, s: State<'_, Arc<AppState>>) -> R<serde_json::Value> {
     let mut net = s.remote.net.lock().unwrap().clone();
     let mut pins = vec![];
     for device in &mut net.peers {
         if let Some(cert) = s.book.pin(&net.scope, &device.id)? {
             device.ready = device.online;
+            let fingerprint = digest(&cert);
+            let rule = crate::comfort::rule(&s.book, &net.scope, &device.id, &fingerprint)?;
             pins.push(
-                serde_json::json!({"name":device.name,"id":device.id,"fingerprint":digest(&cert)}),
+                serde_json::json!({"name":device.name,"id":device.id,"fingerprint":fingerprint,"folder":rule.as_ref().map(|r|&r.0),"auto":rule.as_ref().is_some_and(|r|r.2)}),
             );
         }
     }
@@ -40,7 +44,7 @@ fn panel(s: State<'_, Arc<AppState>>) -> R<serde_json::Value> {
         }
     }
     Ok(
-        serde_json::json!({"net":net,"pair":pair.clone(),"pins":pins,"listener":s.remote.listener.lock().unwrap().clone(),"off":s.remote.off()}),
+        serde_json::json!({"watch":s.remote.watch.lock().unwrap().clone(),"explorer":explorer.0.lock().unwrap().is_some(),"net":net,"pair":pair.clone(),"pins":pins,"listener":s.remote.listener.lock().unwrap().clone(),"off":s.remote.off()}),
     )
 }
 #[tauri::command]
@@ -100,8 +104,17 @@ fn jobs(s: State<'_, Arc<AppState>>) -> R<Vec<Job>> {
     Ok(out)
 }
 #[tauri::command]
-async fn prepare(app: AppHandle, drop_event: bool, folder: bool) -> R<Option<Pick>> {
-    let paths = if drop_event {
+async fn prepare(
+    app: AppHandle,
+    drop_event: bool,
+    folder: bool,
+    source: Option<String>,
+) -> R<Option<Pick>> {
+    let paths = if source.as_deref() == Some("clipboard") {
+        Some(crate::comfort::clipboard(&app)?)
+    } else if source.as_deref() == Some("explorer") {
+        app.state::<Explorer>().0.lock().unwrap().take()
+    } else if drop_event {
         app.state::<Dropped>().0.lock().unwrap().take()
     } else if folder {
         app.dialog()
@@ -217,35 +230,25 @@ async fn control(
                 return Err("유효한 요청이 아닙니다.".into());
             }
         }
-        let Some(dest) = app
-            .dialog()
-            .file()
+        let peer = shared.lock().unwrap().peer_id.clone();
+        let scope = s.remote.net.lock().unwrap().scope.clone();
+        let mut picker = app.dialog().file();
+        if let Some(pin) = s.book.pin(&scope, &peer)? {
+            if let Some((dir, _, _)) = crate::comfort::rule(&s.book, &scope, &peer, &digest(&pin))?
+            {
+                if lock_dir(&dir).is_ok() {
+                    picker = picker.set_directory(dir)
+                }
+            }
+        }
+        let Some(dest) = picker
             .set_title("복사본을 저장할 로컬 NTFS 폴더 선택")
             .blocking_pick_folder()
         else {
             return Ok(false);
         };
         let dest = dest.into_path().map_err(fail)?;
-        let _guards = lock_dir(&dest)?;
-        let mut j = shared.lock().unwrap();
-        volume_check(
-            &dest,
-            Some(
-                j.size
-                    * if j.folders > 0 && !j.direct_tree() {
-                        2
-                    } else {
-                        1
-                    },
-            ),
-        )?;
-        j.checkpoint.root = dest.clone();
-        j.step("accept")?;
-        if let Err(e) = s.book.save(&j) {
-            j.phase = "pending".into();
-            return Err(e);
-        }
-        s.selected.lock().unwrap().insert(id, dest);
+        crate::comfort::accept(&s, &shared, dest, None)?;
         Ok(true)
     }
 }
@@ -264,7 +267,13 @@ fn quit(app: AppHandle) {
 }
 pub fn start() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .manage(Explorer(Mutex::new(crate::comfort::args(
+            std::env::args().collect(),
+        ))))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if let Some(paths) = crate::comfort::args(args) {
+                *app.state::<Explorer>().0.lock().unwrap() = Some(paths);
+            }
             tray::show(app)
         }))
         .plugin(tauri_plugin_autostart::Builder::new().arg("--tray").build())
@@ -274,6 +283,8 @@ pub fn start() {
             let dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let book = Book(dir.join("transfers.db"));
+            crate::comfort::init(&book).map_err(std::io::Error::other)?;
+            crate::comfort::purge(&dir);
             let jobs = book.load().map_err(std::io::Error::other)?;
             book.setup_identity().map_err(std::io::Error::other)?;
             let state = Arc::new(AppState {
@@ -308,6 +319,9 @@ pub fn start() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            crate::smart::watch,
+            crate::comfort::destination,
+            crate::comfort::explorer,
             network,
             panel,
             pairing,
